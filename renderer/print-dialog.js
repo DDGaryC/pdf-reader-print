@@ -1,5 +1,7 @@
 import { planSheets, printablePlan, sheetsOfPaper } from './n-up.js';
 import { parsePageRange } from './page-range.js';
+import { OPS } from './doc-view.js';
+import { findAppearanceRisks, hasRisks, rasterOrder, rasterize, riskWords } from './print-raster.js';
 import { SetupPicker } from './print-setups.js';
 import {
   applyPrintSettings, fillPrinters, PAPER_POINTS, readPrintSettings, scanPages, SheetPreview, sidewaysDuplexHint, validCopies,
@@ -10,6 +12,21 @@ const $ = (id) => document.getElementById(id);
 const MESSAGE_PRINT_FAILED = '列印失敗，請確認印表機可以使用後再試一次。';
 const MESSAGE_CANNOT_ARRANGE = '這份檔案沒辦法排成一張多頁，請改成每張紙印 1 頁。';
 const MESSAGE_CANNOT_UNLOCK = '這份檔案沒辦法用密碼解開來列印，請先用 PDFgear 移除密碼再列印。';
+const MESSAGE_CANNOT_PREPARE = '沒辦法照畫面的樣子準備這份檔案。請取消勾選「照畫面的樣子印」再印一次。';
+
+// Fonts not carried in the file and lines of no width, found once per open document.
+const risksOf = new WeakMap();
+
+function appearanceRisks(view) {
+  if (!risksOf.has(view)) {
+    const pages = Array.from({ length: view.pageCount }, (_v, i) => i + 1);
+    risksOf.set(view, findAppearanceRisks(view.doc, pages, OPS).catch((err) => {
+      console.warn('checking fonts and lines failed:', err);
+      return { fonts: [], thinLines: false };
+    }));
+  }
+  return risksOf.get(view);
+}
 
 // Page directions and unprintable annotations, worked out once per open document.
 const scans = new WeakMap();
@@ -126,6 +143,11 @@ function updateNotices() {
     ? session.resolved.pages.reduce((sum, n) => sum + (session.scan.hiddenAnnotations[n] ?? 0), 0)
     : 0;
   if (hidden > 0) addNotice(`有 ${hidden} 個註解沒有設定為可列印，不會印出。`, 'warning');
+  if (hasRisks(session.risks)) {
+    addNotice($('print-as-seen').checked
+      ? `這份檔案${riskWords(session.risks)}，直接印會和畫面不一樣，所以已勾選「照畫面的樣子印」。`
+      : `這份檔案${riskWords(session.risks)}，直接印可能和畫面不一樣。勾選「照畫面的樣子印」可以印得和預覽一樣。`, 'warning');
+  }
 }
 
 function updateDuplexHint() {
@@ -239,14 +261,36 @@ async function startPrint() {
   setBusy(true, printer.asksForFile
     ? '請在跳出的「另存列印輸出」視窗選擇存檔位置。存好後還要處理每一頁，頁數多時要等一下。'
     : '處理中，請稍候…');
+  const sheets = current.plan ? printablePlan(current.plan, $('print-border').checked) : null;
+  // As shown on screen: the pages go over as pictures, drawn here from the open document.
+  let raster = null;
+  if ($('print-as-seen').checked) {
+    const order = rasterOrder(current.resolved.pages, sheets);
+    const job = await rasterize(current.view.doc, order.pageNumbers, {
+      onProgress: (done, total) => showStatus(`正在照畫面的樣子準備第 ${Math.min(done + 1, total)} / ${total} 頁…`),
+    });
+    current.view.releaseMemory();
+    if (session !== current) return;
+    if (!job) {
+      setBusy(false);
+      showStatus(MESSAGE_CANNOT_PREPARE, true);
+      return;
+    }
+    raster = { job, sheets: order.sheets };
+    showStatus(printer.asksForFile
+      ? '請在跳出的「另存列印輸出」視窗選擇存檔位置。'
+      : '處理中，請稍候…');
+  }
   const result = await window.api.print({
     fileId: current.view.file.id,
     settings: readSettings(),
     pages: current.resolved.range,
     copies: validCopies($('print-copies')),
-    sheets: current.plan ? printablePlan(current.plan, $('print-border').checked) : null,
+    sheets: raster ? raster.sheets : sheets,
+    raster: raster?.job ?? null,
     // Sumatra cannot be given a password, so the main program unlocks a temporary copy.
-    password: current.info.needsOpenPassword ? current.view.openPassword() : null,
+    // Pictures of the pages need no password.
+    password: !raster && current.info.needsOpenPassword ? current.view.openPassword() : null,
   });
   setBusy(false);
   if (result.ok) {
@@ -260,6 +304,7 @@ async function startPrint() {
   if (result.reason === 'PRINT_FAILED' && printer.asksForFile) showStatus('已取消，沒有列印。');
   else if (result.reason === 'CANNOT_ARRANGE') showStatus(MESSAGE_CANNOT_ARRANGE, true);
   else if (result.reason === 'CANNOT_UNLOCK') showStatus(MESSAGE_CANNOT_UNLOCK, true);
+  else if (result.reason === 'CANNOT_PREPARE') showStatus(MESSAGE_CANNOT_PREPARE, true);
   else showStatus(MESSAGE_PRINT_FAILED, true);
 }
 
@@ -282,8 +327,11 @@ export async function openPrintDialog(view, { onDone, onSwitch = null }) {
     preview: sheetPreview,
     plan: null,
     layoutToken: 0,
+    risks: null,
   };
   const current = session;
+  $('print-as-seen').checked = false;
+  $('print-as-seen-hint').hidden = true;
 
   sheetPreview.resetZoom();
   $('print-copies').value = 1;
@@ -332,6 +380,17 @@ export async function openPrintDialog(view, { onDone, onSwitch = null }) {
     updateSummary();
     updateNotices();
   }, (err) => console.warn('page check failed:', err));
+
+  // A file that would print differently from the screen gets the box ticked for it.
+  appearanceRisks(view).then((risks) => {
+    if (session !== current) return;
+    current.risks = risks;
+    if (hasRisks(risks) && !current.busy) {
+      $('print-as-seen').checked = true;
+      $('print-as-seen-hint').hidden = false;
+    }
+    updateNotices();
+  });
 }
 
 function wire() {
@@ -393,6 +452,10 @@ function wire() {
   $('print-custom').addEventListener('input', rebuildSoon);
   $('print-grayscale').addEventListener('change', () => {
     $('print-sheets').classList.toggle('gray', $('print-grayscale').checked);
+  });
+  $('print-as-seen').addEventListener('change', () => {
+    $('print-as-seen-hint').hidden = !$('print-as-seen').checked;
+    if (session) updateNotices();
   });
   // The saved setup shown follows every change to the settings.
   $('print-fields').addEventListener('change', () => {

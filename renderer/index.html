@@ -340,6 +340,8 @@
           <p id="print-duplex-hint" class="print-hint" hidden></p>
 
           <label class="print-check"><input id="print-grayscale" type="checkbox"> 灰階列印</label>
+          <label class="print-check" title="用和畫面、預覽同一套方式把每一頁畫成圖再印。字型沒放在檔案裡、或很細的線印不出來時用"><input id="print-as-seen" type="checkbox"> 照畫面的樣子印</label>
+          <p id="print-as-seen-hint" class="print-hint print-under-check" hidden>印出來會和預覽一樣，太細的線會加粗到看得見。要多等一下，頁數多時更久。</p>
         </fieldset>
 
         <p id="print-status" role="status" hidden></p>
@@ -453,6 +455,8 @@
           <p id="batch-duplex-hint" class="print-hint" hidden></p>
 
           <label class="print-check"><input id="batch-grayscale" type="checkbox"> 灰階列印</label>
+          <label class="print-check" title="只用在清單上有標示的檔案：字型沒放在檔案裡、或有很細的線。其他檔案照一般方式印"><input id="batch-as-seen" type="checkbox" checked> 需要的檔案照畫面的樣子印</label>
+          <p class="print-hint print-under-check">字型沒放在檔案裡、或有很細的線的檔案，會先畫成圖再印，印出來才會和畫面一樣。這些檔案會慢一點。</p>
         </fieldset>
 
         <div id="batch-progress" hidden>

@@ -488,6 +488,7 @@ body.resizing-sidebar { cursor: col-resize; }
 .print-check input { margin: 0; }
 .print-check.print-indent { margin: -6px 0 0 58px; }
 .print-hint.print-indent { margin: -6px 0 0 58px; }
+.print-hint.print-under-check { margin: -8px 0 0 20px; }
 .print-row select:disabled { color: var(--muted); background: var(--backdrop); }
 .print-hint { margin: -6px 0 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .print-group .print-hint, .print-group .print-error { margin: 0; }

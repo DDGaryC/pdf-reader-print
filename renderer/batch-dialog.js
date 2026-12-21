@@ -1,5 +1,6 @@
 import { batchMessage, batchSummary, runBatch } from './batch-run.js';
-import { openDocumentTask } from './doc-view.js';
+import { OPS, openDocumentTask } from './doc-view.js';
+import { findAppearanceRisks, hasRisks, rasterOrder, rasterize, riskWords } from './print-raster.js';
 import { FileList } from './file-list.js';
 import { planSheets, printablePlan, sheetsOfPaper } from './n-up.js';
 import {
@@ -17,6 +18,7 @@ const OUTCOME_NOTES = {
 };
 const NOTE_CANNOT_ARRANGE = { text: '沒辦法排成一張多頁，請把「每張紙」改成印 1 頁再印這個檔案。', kind: 'error' };
 const NOTE_CANNOT_UNLOCK = { text: '沒辦法用密碼解開來列印，請先用 PDFgear 移除密碼。', kind: 'error' };
+const NOTE_CANNOT_PREPARE = { text: '沒辦法照畫面的樣子準備這個檔案。取消勾選「需要的檔案照畫面的樣子印」可以照一般方式印。', kind: 'error' };
 const PROBLEM_LOCKED = '有開啟密碼，按右邊的鑰匙輸入密碼才會列印';
 
 let session = null;
@@ -25,6 +27,8 @@ const readSettings = () => readPrintSettings('batch');
 const sheetPreview = new SheetPreview($('batch-sheets'), readSettings, 'batch');
 const selectedPrinter = () => session.printers.find((printer) => printer.name === $('batch-printer').value) ?? null;
 const perSheet = () => Number($('batch-per-sheet').value);
+// Files that would print differently from the screen go to the printer as pictures.
+const printsAsSeen = (item) => $('batch-as-seen').checked && hasRisks(item.risks);
 const twoSided = () => $('batch-duplex').value !== 'simplex';
 
 // Several pages per sheet are only for files with more than one page; the rest print as usual.
@@ -111,8 +115,17 @@ function rowNotes(item) {
   const notes = [];
   if (item.outcome === 'failed' && item.outcomeReason === 'CANNOT_ARRANGE') notes.push(NOTE_CANNOT_ARRANGE);
   else if (item.outcome === 'failed' && item.outcomeReason === 'CANNOT_UNLOCK') notes.push(NOTE_CANNOT_UNLOCK);
+  else if (item.outcome === 'failed' && item.outcomeReason === 'CANNOT_PREPARE') notes.push(NOTE_CANNOT_PREPARE);
   else if (OUTCOME_NOTES[item.outcome]) notes.push(OUTCOME_NOTES[item.outcome]);
   if (item.printForbidden) notes.push({ text: '作者設定為禁止列印，一樣會印出。', kind: 'warning' });
+  if (hasRisks(item.risks)) {
+    notes.push({
+      text: printsAsSeen(item)
+        ? `${riskWords(item.risks)}，會照畫面的樣子印（比較慢）。`
+        : `${riskWords(item.risks)}，印出來可能和畫面不一樣。`,
+      kind: 'warning',
+    });
+  }
   if (item.hiddenAnnotations > 0) notes.push({ text: `有 ${item.hiddenAnnotations} 個註解沒有設定為可列印，不會印出。`, kind: 'warning' });
   // Sheets are a new file, so a protected file laid out several to a sheet can turn clockwise.
   if (item.isProtected && readSettings().direction === 'clockwise' && !planFor(item)) notes.push({ text: '受保護，會用逆時針轉向。', kind: 'warning' });
@@ -139,6 +152,10 @@ const files = new FileList({
     });
     item.landscape = scan.landscape.filter(Boolean).length;
     item.hiddenAnnotations = scan.hiddenAnnotations.reduce((sum, count) => sum + count, 0);
+    item.risks = await findAppearanceRisks(doc, Array.from({ length: doc.numPages }, (_v, i) => i + 1), OPS).catch((err) => {
+      if (!item.removed) console.warn('checking fonts and lines failed:', err);
+      return null;
+    });
     item.shapes = null;
     if (doc.numPages > 1) {
       try {
@@ -255,6 +272,28 @@ function showProgress(current, item, position, total) {
   $('batch-progress-text').textContent = `正在列印 ${position} / ${total}：${item.name}`;
 }
 
+// Opens the file again to draw its pages as pictures; null when that cannot be done.
+async function picturesOf(current, item, sheets) {
+  const task = openDocumentTask(item.file, () => {}, item.password ?? undefined);
+  try {
+    const doc = await task.promise;
+    const order = rasterOrder(Array.from({ length: doc.numPages }, (_v, i) => i + 1), sheets);
+    const base = $('batch-progress-text').textContent;
+    const job = await rasterize(doc, order.pageNumbers, {
+      onProgress: (done, total) => {
+        $('batch-progress-text').textContent = `${base}（照畫面準備第 ${Math.min(done + 1, total)} / ${total} 頁）`;
+      },
+    });
+    $('batch-progress-text').textContent = base;
+    return job ? { job, sheets: order.sheets } : null;
+  } catch (err) {
+    console.warn('opening the file to draw its pages failed:', err);
+    return null;
+  } finally {
+    await task.destroy().catch(() => {});
+  }
+}
+
 async function startBatch() {
   if (!session || $('batch-start').disabled) return;
   const current = session;
@@ -274,17 +313,23 @@ async function startBatch() {
     : '');
 
   const result = await runBatch(files.items, {
-    print: (item) => {
+    print: async (item) => {
       const plan = planFor(item);
-      return window.api.print({
-        fileId: item.file.id,
-        settings,
-        pages: '',
-        copies,
-        isProtected: item.isProtected,
-        sheets: plan ? printablePlan(plan, border) : null,
-        password: item.password ?? null,
-      });
+      const sheets = plan ? printablePlan(plan, border) : null;
+      if (!printsAsSeen(item)) {
+        return window.api.print({
+          fileId: item.file.id,
+          settings,
+          pages: '',
+          copies,
+          isProtected: item.isProtected,
+          sheets,
+          password: item.password ?? null,
+        });
+      }
+      const raster = await picturesOf(current, item, sheets);
+      if (!raster) return { ok: false, reason: 'CANNOT_PREPARE' };
+      return window.api.print({ fileId: item.file.id, settings, pages: '', copies, sheets: raster.sheets, raster: raster.job });
     },
     shouldStop: () => current.stopRequested,
     stopOnCancel: printer.asksForFile,
@@ -383,6 +428,7 @@ export async function openBatchDialog({ openFiles, onClose, askPassword, openPas
   // Not remembered: a forgotten "4 per sheet" would shrink the next printout without warning.
   $('batch-per-sheet').value = '1';
   $('batch-border').checked = false;
+  $('batch-as-seen').checked = true;
   $('batch-printer').replaceChildren();
   $('batch-printer-hint').hidden = true;
   $('batch-add-open').hidden = openFiles().length === 0;
@@ -455,6 +501,9 @@ function wire() {
   });
   $('batch-grayscale').addEventListener('change', () => {
     $('batch-sheets').classList.toggle('gray', $('batch-grayscale').checked);
+  });
+  $('batch-as-seen').addEventListener('change', () => {
+    if (session) files.updateAllRows();
   });
   // The saved setup shown follows every change to the settings.
   $('batch-fields').addEventListener('change', () => {

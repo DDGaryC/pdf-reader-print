@@ -3,8 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const { pdfPathsFromArgv } = require('./lib/args');
 const { IMAGE_EXTENSIONS, IMAGE_PAPERS, MAX_IMAGE_BYTES, isImagePath, readImageInfo, shownSize } = require('./lib/images');
-const { removeOldTempFiles, writeClockwiseCopy } = require('./lib/normalize');
-const { writeSheetsCopy } = require('./lib/n-up');
+const { removeOldTempFiles, rotateLandscapeClockwise, writeClockwiseCopy, writePrintCopy } = require('./lib/normalize');
+const { buildSheets, writeSheetsCopy } = require('./lib/n-up');
 const { chooseWindow } = require('./lib/open-route');
 const { mergeFiles, organizeFiles, saveCopy, splitFile } = require('./lib/pages');
 const { PdfFiles } = require('./lib/pdf-files');
@@ -13,6 +13,7 @@ const {
   buildPrintArgs, choosePrinter, mergePrinters, queryWindowsPrinters, runSumatra, sanitizePrintSettings,
 } = require('./lib/printer');
 const { addSetup, removeSetup, sanitizeSetups } = require('./lib/print-setups');
+const { RasterJobs } = require('./lib/raster');
 const recent = require('./lib/recent');
 const { loadSettings, saveSettings } = require('./lib/settings');
 const { usablePassword, writeUnlockedCopy } = require('./lib/unlock');
@@ -59,6 +60,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const pdfFiles = new PdfFiles();
+// Pages sent over as pictures, for printing a file the way the screen shows it.
+const rasterJobs = new RasterJobs();
 // One entry for each open window, by the id of its page.
 const windows = new Map();
 let lastActive = null;
@@ -262,9 +265,20 @@ async function organizePages(win, request) {
   return organizeFiles(sources, request.layout, result.filePath);
 }
 
-async function runPrintJob(request) {
+// Printing from pictures of the pages. They carry no fonts and no lock, so they can be
+// turned either way and laid out several to a sheet like any ordinary file.
+async function writeRasterCopy(job, sheets, direction) {
+  let bytes = await job.save();
+  if (sheets) bytes = await buildSheets(bytes, sheets);
+  else if (direction === 'clockwise') ({ bytes } = await rotateLandscapeClockwise(bytes));
+  return writePrintCopy(bytes, printTempDir());
+}
+
+async function runPrintJob(request, owner) {
   const filePath = pdfFiles.pathOf(request?.fileId);
+  const rasterJob = request?.raster ? rasterJobs.take(request.raster, owner) : null;
   if (!filePath) return { ok: false, reason: 'NOT_OPEN' };
+  if (request.raster && !rasterJob) return { ok: false, reason: 'BAD_REQUEST' };
   const options = sanitizePrintSettings(request.settings);
   settings.print = options;
   persistSettings();
@@ -278,7 +292,15 @@ async function runPrintJob(request) {
   if (password !== null && !usablePassword(password)) return { ok: false, reason: 'BAD_REQUEST' };
   // Several pages per sheet: a file of whole sheets, already turned the chosen way.
   const sheets = request.sheets ?? null;
-  if (sheets) {
+  if (rasterJob) {
+    try {
+      tempFile = await writeRasterCopy(rasterJob, sheets, options.direction);
+      target = tempFile;
+    } catch (err) {
+      console.warn('could not put the page pictures together', err);
+      return { ok: false, reason: sheets ? 'CANNOT_ARRANGE' : 'CANNOT_PREPARE' };
+    }
+  } else if (sheets) {
     try {
       tempFile = await writeSheetsCopy(filePath, sheets, printTempDir(), password ?? '');
       target = tempFile;
@@ -316,7 +338,8 @@ async function runPrintJob(request) {
       // The sheets are paper-sized and hold only the chosen pages.
       ...(sheets ? { scale: 'fit' } : {}),
       file: target,
-      pages: sheets ? '' : request.pages,
+      // Pictures hold only the chosen pages, in order.
+      pages: sheets || rasterJob ? '' : request.pages,
       copies: request.copies,
       appDataDir: path.join(app.getPath('userData'), 'sumatra'),
     });
@@ -446,6 +469,7 @@ function createWindow() {
   });
   win.on('closed', () => {
     windows.delete(pageId);
+    rasterJobs.dropOwner(pageId);
     for (const id of state.fileIds) pdfFiles.close(id);
     if (lastActive === state) lastActive = [...windows.values()].at(-1) ?? null;
   });
@@ -580,7 +604,19 @@ function registerIpc() {
   ipcMain.handle('app:version', () => app.getVersion());
   ipcMain.handle('app:openDefaultApps', () => shell.openExternal(DEFAULT_APPS_URI));
   ipcMain.handle('print:options', (event) => printOptions(event.sender));
-  ipcMain.handle('print:run', (_event, request) => runPrintJob(request));
+  ipcMain.handle('print:run', (event, request) => runPrintJob(request, event.sender.id));
+  ipcMain.handle('print:rasterBegin', (event) => rasterJobs.begin(event.sender.id));
+  ipcMain.handle('print:rasterPage', async (event, id, page) => {
+    try {
+      await rasterJobs.addPage(id, event.sender.id, page);
+      return true;
+    } catch (err) {
+      console.warn('could not take a page picture', err?.message ?? err);
+      rasterJobs.drop(id, event.sender.id);
+      return false;
+    }
+  });
+  ipcMain.handle('print:rasterDrop', (event, id) => rasterJobs.drop(id, event.sender.id));
   ipcMain.on('renderer:ready', (event) => {
     const state = stateOf(event);
     if (!state) return;

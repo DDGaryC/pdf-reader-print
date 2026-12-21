@@ -14,6 +14,7 @@ const path = require('path');
 const { PDFDocument } = require('@cantoo/pdf-lib');
 const { PdfFiles } = require('../../lib/pdf-files');
 const runCompareTests = require('./compare');
+const runAsSeenTests = require('./as-seen');
 const runFeatures14Tests = require('./features14');
 const runOrganizeTests = require('./organize');
 const runWindowTests = require('./windows');
@@ -2205,6 +2206,24 @@ async function run(win) {
     text,
     userData,
     value,
+    waitFor,
+  });
+
+  // ---- Version 1.5: printing a file the way the screen shows it
+  await runAsSeenTests({
+    app,
+    check,
+    click,
+    fixture,
+    js,
+    openFiles,
+    pause,
+    press,
+    printCalls,
+    setPicked: (paths) => { pickedFiles = paths; },
+    shot,
+    tabCount,
+    text,
     waitFor,
   });
 

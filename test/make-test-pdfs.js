@@ -370,6 +370,18 @@ async function makeOutlined(name) {
   fs.writeFileSync(path.join(outDir, name), await doc.save());
 }
 
+// A frame drawn with a line of no width, the way some invoice programs draw theirs:
+// one pixel on any screen, one dot on a printer, which cannot be seen.
+async function makeHairline(name) {
+  const { rectangle, setLineWidth, stroke, setStrokingGrayscaleColor } = require('@cantoo/pdf-lib');
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage(A4);
+  page.drawText('HAIRLINE FRAME', { x: 130, y: 600, size: 24, font });
+  page.pushOperators(setStrokingGrayscaleColor(0), setLineWidth(0), rectangle(100, 300, 300, 400), stroke());
+  fs.writeFileSync(path.join(outDir, name), await doc.save());
+}
+
 // Needs a password to open (AES-128), two pages, saved the way most programs save today.
 async function makeAesLocked(name, password) {
   const doc = await PDFDocument.create();
@@ -405,6 +417,7 @@ async function makeAesLocked(name, password) {
   makeEncrypted('enc-owner-no-print.pdf', '', 'owner', -8);
   await makeAesLocked('enc-aes-password.pdf', 'test1234');
   await makeOutlined('outline.pdf');
+  await makeHairline('hairline.pdf');
   makeCjk('cjk-not-embedded.pdf');
   makeCompareDocs();
   await makeNoText('compare-scan.pdf');

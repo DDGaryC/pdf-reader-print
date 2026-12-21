@@ -112,6 +112,7 @@ export function createPageViewer(host) {
 
 export const PAGE_DRAWN = pdfjsViewer.RenderingStates.FINISHED;
 export { pdfjsLib };
+export const { OPS } = pdfjsLib;
 
 // What a print dialog has to warn about for this document.
 export async function printInfoOf(doc) {
